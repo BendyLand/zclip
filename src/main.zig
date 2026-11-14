@@ -1,29 +1,31 @@
 const std = @import("std");
 const cmd = @import("commands.zig");
 const daemon = @import("daemon.zig");
-const Alloc = std.mem.Allocator;
-var pg_alloc = std.heap.page_allocator;
+
+const MAX_STDIN_BYTES: usize = 16 * 1024 * 1024;
 
 pub fn main() !void {
-    // Use to check for leaks (be sure to comment out the call to daemonize)
-    // var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    // defer {
-    //     const result = gpa.deinit();
-    //     if (result == .leak) std.debug.print("LEAKS DETECTED\n", .{});
-    // }
-    // const allocator = gpa.allocator();
-    const args = try std.process.argsAlloc(pg_alloc);
-    defer std.process.argsFree(pg_alloc, args);
+    const cli_alloc = std.heap.c_allocator;
+    const args = try std.process.argsAlloc(cli_alloc);
+    defer std.process.argsFree(cli_alloc, args);
+
     // auto-detect Wayland from the environment; override with --wayland / --x11.
     var use_wayland = std.posix.getenv("WAYLAND_DISPLAY") != null;
     const is_daemon_mode = blk: {
         if (args.len == 1) break :blk true;
         if (args.len == 2) {
-            if (std.mem.eql(u8, args[1], "--wayland")) { use_wayland = true;  break :blk true; }
-            if (std.mem.eql(u8, args[1], "--x11"))     { use_wayland = false; break :blk true; }
+            if (std.mem.eql(u8, args[1], "--wayland")) {
+                use_wayland = true;
+                break :blk true;
+            }
+            if (std.mem.eql(u8, args[1], "--x11")) {
+                use_wayland = false;
+                break :blk true;
+            }
         }
         break :blk false;
     };
+
     if (is_daemon_mode) {
         if (try daemon.safeToStartDaemon()) {
             // No args (or backend flag only) -> run in daemon mode
@@ -31,31 +33,40 @@ pub fn main() !void {
                 std.debug.print("Failed to daemonize: {any}\n", .{err});
                 return;
             };
-            try daemon.runDaemon(pg_alloc, use_wayland);
+            var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+            defer {
+                const status = gpa.deinit();
+                if (status == .leak) std.debug.print("LEAKS DETECTED\n", .{});
+            }
+            try daemon.runDaemon(gpa.allocator(), use_wayland);
         }
     }
     else {
         // args given -> run in sender mode
-        const arg = try std.mem.join(pg_alloc, " ", args[1..]);
+        const arg = try std.mem.join(cli_alloc, " ", args[1..]);
+        defer cli_alloc.free(arg);
+
+        var stdin_buf: ?[]u8 = null;
+        defer if (stdin_buf) |b| cli_alloc.free(b);
+
+        var parsed_command: ?cmd.Command = null;
+        defer if (parsed_command) |c| c.deinit(cli_alloc);
+
         var command: cmd.Command = undefined;
         if (std.mem.eql(u8, arg, "push")) {
-            // no argument? try to read from stdin
             var stdin_reader = std.io.getStdIn().reader();
-            var value = try stdin_reader.readAllAlloc(pg_alloc, 1024 * 1024);
-            value = @constCast(std.mem.trimRight(u8, value, " \n"));
+            const raw = try stdin_reader.readAllAlloc(cli_alloc, MAX_STDIN_BYTES);
+            stdin_buf = raw;
+            const value = std.mem.trimRight(u8, raw, " \n");
             command = cmd.Command{ .Push = value };
         }
         else if (std.mem.eql(u8, arg, "pipe")) {
-            // no argument? try to read from stdin
             var stdin_reader = std.io.getStdIn().reader();
-            var value = try stdin_reader.readAllAlloc(pg_alloc, 1024 * 1024);
-            value = @constCast(std.mem.trimRight(u8, value, " \n"));
+            const raw = try stdin_reader.readAllAlloc(cli_alloc, MAX_STDIN_BYTES);
+            stdin_buf = raw;
+            const value = std.mem.trimRight(u8, raw, " \n");
             daemon.sendCommandToDaemon(.{ .Push = value }) catch |err| {
                 std.debug.print("Unable to send `push` command to daemon: {any}\n", .{err});
-                std.posix.exit(1);
-            };
-            daemon.sendCommandToDaemon(.Last) catch |err| {
-                std.debug.print("Unable to send `last` command to daemon: {any}\n", .{err});
                 std.posix.exit(1);
             };
             return;
@@ -65,15 +76,19 @@ pub fn main() !void {
             return;
         }
         else {
-            command = cmd.parse(arg, pg_alloc) catch |err| {
+            command = cmd.parse(arg, cli_alloc) catch |err| {
                 const writer = std.io.getStdErr().writer();
                 if (err == error.UnknownCommand) {
                     _ = try writer.write("Unknown command. To see a list of valid commands, please run `zclip help`.\n");
                 }
-                else std.debug.print("Unable to send command to daemon: {any}\n", .{err});
+                else {
+                    std.debug.print("Unable to send command to daemon: {any}\n", .{err});
+                }
                 std.posix.exit(1);
             };
+            parsed_command = command;
         }
+
         daemon.sendCommandToDaemon(command) catch |err| {
             const writer = std.io.getStdErr().writer();
             if (err == error.FileNotFound) {
@@ -86,9 +101,17 @@ pub fn main() !void {
             else if (err == error.ConnectionRefused) {
                 _ = try writer.write("Daemon crashed at some point.\nPlease manually remove `/tmp/zclip.sock` to restore functionality.\nYou may also check `/tmp/zclip.log` to see what happened.\n");
             }
-            else std.debug.print("Unable to send command to daemon: {any}\n", .{err});
+            else {
+                std.debug.print("Unable to send command to daemon: {any}\n", .{err});
+            }
             std.posix.exit(1);
         };
     }
 }
 
+test {
+    _ = @import("commands.zig");
+    _ = @import("storage.zig");
+    _ = @import("daemon.zig");
+    _ = @import("wayland.zig");
+}

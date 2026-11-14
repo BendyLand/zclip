@@ -178,4 +178,3 @@ pub const ClipboardContext = struct {
         }
     }
 };
-

@@ -17,7 +17,7 @@ pub const HELP_MSG =
     \\                     (Note: `zclip pipe <entry>` will not work; it is *only* for use in pipes.)
     \\  get  <number>    - Set your system clipboard to the contents of a saved entry.
     \\                     (Tip: use `zclip list` to see entry numbers.)
-    \\  last             - Alias for `zclip get 10000`; effectively gets most recently saved value.
+    \\  last             - Alias for getting the most recently saved value.
     \\  list [flag]      - Print all currently saved entries; including a flag will show full entries.
     \\                     (Valid flags: -v, --verbose, full, all.)
     \\  len              - Print the number of saved entries.
@@ -27,8 +27,7 @@ pub const HELP_MSG =
     \\  load             - Load saved entries from persistent storage into memory.
     \\  clear            - Remove all saved items from the list.
     \\                     (Note: the current system clipboard becomes the new first entry.)
-    \\  reset            - Shortcut for: zclip push "" -> zclip get 10000 -> zclip clear.
-    \\                     (Effectively empties both clipboard *and* saved list.)
+    \\  reset            - Empties both the system clipboard *and* the saved list.
     \\  help             - Print this help menu.
     \\  exit             - Shut down the daemon and wipe all saved entries.
     \\
@@ -40,9 +39,25 @@ pub const HELP_MSG =
     \\
 ;
 
+const MAX_SOCKET_MSG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CLIPBOARD_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+
+var shutdown_requested = std.atomic.Value(bool).init(false);
+
+fn handleShutdownSignal(_: c_int) callconv(.C) void {
+    shutdown_requested.store(true, .release);
+}
+
+fn ignoreSignal(_: c_int) callconv(.C) void {}
+
 const sockaddr_un = extern struct {
     family: std.posix.sa_family_t,
     path: [108]u8,
+};
+
+const SockTimeval = extern struct {
+    sec: isize,
+    usec: isize,
 };
 
 fn makeSockAddrUn(path: []const u8) sockaddr_un {
@@ -52,20 +67,132 @@ fn makeSockAddrUn(path: []const u8) sockaddr_un {
     return addr;
 }
 
-pub fn runDaemon(allocator: std.mem.Allocator, use_wayland: bool) !void {
-    _ = cb.c.signal(cb.c.SIGCHLD, handle_sigchld);
-    // Initialise whichever backend we need.
-    var clipboard: ?cb.ClipboardContext = if (!use_wayland) try cb.ClipboardContext.init() else null;
-    defer if (clipboard) |*ctx| ctx.deinit();
-    var watcher: ?std.process.Child = if (use_wayland) try wl.spawnWatcher(allocator) else null;
-    defer if (watcher) |*w| {
-        _ = w.kill() catch {};
-        _ = w.wait() catch {};
+fn configureSocketTimeouts(fd: std.posix.fd_t, seconds: isize) void {
+    const tv = SockTimeval{ .sec = seconds, .usec = 0 };
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+}
+
+fn writeAllFd(fd: std.posix.fd_t, data: []const u8) !void {
+    var written: usize = 0;
+    while (written < data.len) {
+        const n = try std.posix.write(fd, data[written..]);
+        if (n == 0) return error.BrokenPipe;
+        written += n;
+    }
+}
+
+fn writeAllSocketQuiet(fd: std.posix.fd_t, data: []const u8) void {
+    writeAllFd(fd, data) catch |err| {
+        std.debug.print("Socket write error: {any}\n", .{err});
     };
+}
+
+fn readRequestFromSocket(fd: std.posix.fd_t, buf: *std.ArrayList(u8)) !void {
+    buf.clearRetainingCapacity();
+    var chunk: [64 * 1024]u8 = undefined;
+    while (true) {
+        const n = std.posix.read(fd, &chunk) catch |err| switch (err) {
+            error.WouldBlock => {
+                // If a raw socket client sent a command without `shutdown(.send)`,
+                // process what already arrived instead of dropping the request.
+                if (buf.items.len > 0) break;
+                return err;
+            },
+            else => return err,
+        };
+        if (n == 0) break;
+        if (buf.items.len + n > MAX_SOCKET_MSG_BYTES) {
+            return error.StreamTooLong;
+        }
+        try buf.appendSlice(chunk[0..n]);
+    }
+}
+
+pub fn isValidClipboardText(text: []const u8) bool {
+    if (text.len > MAX_CLIPBOARD_ENTRY_BYTES) return false;
+    if (std.mem.indexOfScalar(u8, text, 0) != null) return false;
+    return std.unicode.utf8ValidateSlice(text);
+}
+
+/// Process all complete `\x00`-terminated entries currently buffered in `wl_accum`.
+pub fn consumeWaylandAccum(
+    wl_accum: *std.ArrayList(u8),
+    master: *storage.MasterList,
+    tray: *storage.Tray,
+) !void {
+    var offset: usize = 0;
+    var modified = false;
+
+    while (std.mem.indexOfScalarPos(u8, wl_accum.items, offset, 0)) |null_pos| {
+        const chunk = wl_accum.items[offset..null_pos];
+        const text = std.mem.trimRight(u8, chunk, "\n");
+        if (text.len > 0 and isValidClipboardText(text) and !master.items.contains(text)) {
+            try master.add(text);
+            modified = true;
+        }
+        offset = null_pos + 1;
+    }
+
+    if (offset > 0) {
+        const leftover = wl_accum.items[offset..];
+        std.mem.copyForwards(u8, wl_accum.items[0..leftover.len], leftover);
+        wl_accum.shrinkRetainingCapacity(leftover.len);
+    }
+
+    // Prevent an oversized invalid/unterminated payload from growing unboundedly in RAM.
+    if (wl_accum.items.len > MAX_CLIPBOARD_ENTRY_BYTES) {
+        wl_accum.clearAndFree();
+    }
+    else if (wl_accum.items.len == 0 and wl_accum.capacity > 64 * 1024) {
+        wl_accum.clearAndFree();
+    }
+
+    if (modified) {
+        try master.updateTray(tray);
+    }
+}
+
+fn stopWatcher(watcher: *std.process.Child) void {
+    const pid = watcher.id;
+    const rc = std.c.waitpid(pid, null, std.c.W.NOHANG);
+    if (rc == 0) {
+        std.posix.kill(pid, std.posix.SIG.TERM) catch {};
+        while (true) {
+            const wrc = std.c.waitpid(pid, null, 0);
+            if (wrc >= 0) break;
+            if (std.posix.errno(wrc) != .INTR) break;
+        }
+    }
+    if (watcher.stdout) |stdout| {
+        stdout.close();
+        watcher.stdout = null;
+    }
+}
+
+pub fn runDaemon(allocator: std.mem.Allocator, use_wayland: bool) !void {
+    shutdown_requested.store(false, .release);
+    _ = cb.c.signal(cb.c.SIGTERM, handleShutdownSignal);
+    _ = cb.c.signal(cb.c.SIGINT, handleShutdownSignal);
+    _ = cb.c.signal(cb.c.SIGPIPE, ignoreSignal);
+
+    // Initialise whichever backend we need.
+    var clipboard: ?cb.ClipboardContext = if (!use_wayland) try cb.ClipboardContext.init()
+     else null;
+    defer if (clipboard) |*ctx| ctx.deinit();
+
+    var watcher: ?std.process.Child = if (use_wayland) try wl.spawnWatcher(allocator)
+     else null;
+    defer if (watcher) |*w| stopWatcher(w);
+
+    var active_wl_copy: ?std.posix.pid_t = null;
+    defer wl.stopActiveCopy(&active_wl_copy);
+
     var tray = storage.Tray.init(allocator);
     defer tray.deinit();
     var master = storage.MasterList.init(allocator);
     defer master.deinit();
+
     const socket_path = "/tmp/zclip.sock";
     const listener_fd = try std.posix.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0);
     defer std.posix.close(listener_fd);
@@ -73,18 +200,20 @@ pub fn runDaemon(allocator: std.mem.Allocator, use_wayland: bool) !void {
     const sockaddr_ptr = @as(*const std.posix.sockaddr, @ptrCast(&sockaddr));
     const sockaddr_len = @as(std.posix.socklen_t, @intCast(@sizeOf(sockaddr_un)));
     try std.posix.bind(listener_fd, sockaddr_ptr, sockaddr_len);
-    try std.posix.listen(listener_fd, 10);
+    defer fs.cwd().deleteFile(socket_path) catch {};
+    try std.posix.listen(listener_fd, 16);
     std.debug.print("Daemon listening on {s} (backend: {s})\n", .{
         socket_path,
-        if (use_wayland) "wayland" else "x11",
+        if (use_wayland) "wayland"
+         else "x11",
     });
+
     // X11-only: set up XFixes selection-change notifications.
     var xfixes_event_base: c_int = 0;
     var xfixes_error_base: c_int = 0;
     var clipboard_atom: cb.c.Atom = 0;
     var last_clip_owner: cb.c.Window = 0;
     var last_poll = try std.time.Instant.now();
-    const poll_interval_ns = std.time.ns_per_s;
 
     if (!use_wayland) {
         if (cb.c.XFixesQueryExtension(clipboard.?.display, &xfixes_event_base, &xfixes_error_base) == 0) {
@@ -98,75 +227,99 @@ pub fn runDaemon(allocator: std.mem.Allocator, use_wayland: bool) !void {
             cb.c.XFixesSetSelectionOwnerNotifyMask,
         );
     }
+
     // fd[0] is the X11 display connection (X11) or the wl-paste --watch pipe (Wayland).
     const monitor_fd: i32 = if (use_wayland)
         @intCast(watcher.?.stdout.?.handle)
     else
         cb.c.XConnectionNumber(clipboard.?.display);
-    var conn_buf: [1024 * 1024]u8 = undefined;
-    const POLLIN = 0x001;
+
+    if (use_wayland) {
+        const flags = try std.posix.fcntl(monitor_fd, std.posix.F.GETFL, 0);
+        const nonblock_flag: usize = @as(u32, @bitCast(std.posix.O{ .NONBLOCK = true }));
+        _ = try std.posix.fcntl(monitor_fd, std.posix.F.SETFL, flags | nonblock_flag);
+    }
+
+    const POLLIN: i16 = 0x001;
+    const POLLERR: i16 = 0x008;
+    const POLLHUP: i16 = 0x010;
+    const POLLNVAL: i16 = 0x020;
     const PollFd = cb.c.struct_pollfd;
     var poll_fds: [2]PollFd = .{
         .{ .fd = monitor_fd, .events = POLLIN, .revents = 0 },
         .{ .fd = listener_fd, .events = POLLIN, .revents = 0 },
     };
-    // persistent accumulation buffer for Wayland pipe reads;
-    // avoids partial-read splits when a single clipboard entry
-    //   spans multiple read() calls.
+
     var wl_accum = std.ArrayList(u8).init(allocator);
     defer wl_accum.deinit();
-    // track spawned wl-copy children so they can be killed on daemon shutdown.
-    var wl_copies = std.ArrayList(std.process.Child).init(allocator);
-    defer {
-        for (wl_copies.items) |*child| {
-            _ = child.kill() catch {};
-            _ = child.wait() catch {};
-        }
-        wl_copies.deinit();
-    }
+
+    var req_buf = std.ArrayList(u8).init(allocator);
+    defer req_buf.deinit();
+
     const EINTR = 4;
-    while (true) {
+    while (!shutdown_requested.load(.acquire)) {
+        if (use_wayland) {
+            wl.reapFinishedCopy(&active_wl_copy);
+        }
+
+        poll_fds[0].revents = 0;
+        poll_fds[1].revents = 0;
         const ready = blk: {
             while (true) {
                 const rc = cb.c.poll(&poll_fds, poll_fds.len, 100);
                 if (rc >= 0) break :blk rc;
+                if (shutdown_requested.load(.acquire)) return;
                 const errno = std.posix.errno(rc);
                 if (@intFromEnum(errno) == EINTR) {
-                    std.debug.print("poll() interrupted by signal, retrying...\n", .{});
                     continue;
                 }
                 std.debug.print("poll() failed with errno {}: {any}\n", .{ errno, errno });
                 return error.PollFailed;
             }
         };
-        if (ready <= 0) continue;
+
+        if (shutdown_requested.load(.acquire)) break;
         const now = try std.time.Instant.now();
-        // handle monitor fd events.
-        if (poll_fds[0].revents & POLLIN != 0) {
+
+        // Handle monitor fd events (including POLLHUP/POLLERR when pipe writer closes).
+        if (ready > 0 and (poll_fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL) != 0)) {
             if (use_wayland) {
                 var read_buf: [64 * 1024]u8 = undefined;
-                const n = std.posix.read(monitor_fd, &read_buf) catch 0;
-                if (n == 0) {
-                    std.debug.print("wl-paste watcher exited, shutting down daemon\n", .{});
-                    return;
-                }
-                try wl_accum.appendSlice(read_buf[0..n]);
-                // process every null-terminated message that has fully arrived.
-                while (std.mem.indexOfScalar(u8, wl_accum.items, 0)) |null_pos| {
-                    const chunk = wl_accum.items[0..null_pos];
-                    const text = std.mem.trimRight(u8, chunk, "\n");
-                    if (text.len > 0 and !master.items.contains(text)) {
-                        try master.add(text);
-                        try master.updateTray(&tray);
+                var watcher_exited = false;
+                while (true) {
+                    const n = std.posix.read(monitor_fd, &read_buf) catch |err| switch (err) {
+                        error.WouldBlock => break,
+                        else => {
+                            std.debug.print("Wayland pipe read failed: {any}\n", .{err});
+                            watcher_exited = true;
+                            break;
+                        },
+                    };
+                    if (n == 0) {
+                        watcher_exited = true;
+                        break;
                     }
-                    const consumed = null_pos + 1;
-                    const leftover = wl_accum.items[consumed..];
-                    std.mem.copyForwards(u8, wl_accum.items[0..leftover.len], leftover);
-                    wl_accum.shrinkRetainingCapacity(leftover.len);
+                    wl_accum.appendSlice(read_buf[0..n]) catch |err| {
+                        std.debug.print("Failed to buffer Wayland clipboard data: {any}\n", .{err});
+                        wl_accum.clearAndFree();
+                        break;
+                    };
+                }
+
+                consumeWaylandAccum(&wl_accum, &master, &tray) catch |err| {
+                    std.debug.print("Failed to store Wayland clipboard entry: {any}\n", .{err});
+                };
+
+                if (watcher_exited) {
+                    std.debug.print("wl-paste watcher exited, shutting down daemon\n", .{});
+                    break;
                 }
             }
             else {
-                // x11: process XFixes selection-owner-change events.
+                if (poll_fds[0].revents & (POLLERR | POLLHUP | POLLNVAL) != 0) {
+                    std.debug.print("X11 display connection closed, shutting down daemon\n", .{});
+                    break;
+                }
                 var event: cb.c.XEvent = undefined;
                 while (cb.c.XPending(clipboard.?.display) > 0) {
                     _ = cb.c.XNextEvent(clipboard.?.display, &event);
@@ -177,9 +330,14 @@ pub fn runDaemon(allocator: std.mem.Allocator, use_wayland: bool) !void {
                             const polled = clipboard.?.captureClipboard(&allocator) catch null;
                             if (polled) |text| {
                                 defer allocator.free(text);
-                                if (!master.items.contains(text)) {
-                                    try master.add(text);
-                                    try master.updateTray(&tray);
+                                if (text.len > 0 and isValidClipboardText(text) and !master.items.contains(text)) {
+                                    master.add(text) catch |err| {
+                                        std.debug.print("Failed to add X11 clipboard entry: {any}\n", .{err});
+                                        continue;
+                                    };
+                                    master.updateTray(&tray) catch |err| {
+                                        std.debug.print("Failed to update tray: {any}\n", .{err});
+                                    };
                                 }
                             }
                         }
@@ -187,93 +345,186 @@ pub fn runDaemon(allocator: std.mem.Allocator, use_wayland: bool) !void {
                 }
             }
         }
-        // x11-only fallback polling.
-        if (!use_wayland) {
-            if (now.since(last_poll) >= std.time.ns_per_s) {
-                last_poll = now;
-                const polled = clipboard.?.captureClipboard(&allocator) catch null;
-                defer if (polled) |text| allocator.free(text);
-                if (polled) |text| {
-                    if (!master.items.contains(text)) {
-                        try master.add(text);
-                        try master.updateTray(&tray);
-                    }
-                }
-            }
-            if (now.since(last_poll) >= poll_interval_ns) {
-                last_poll = now;
-                const current_owner = cb.c.XGetSelectionOwner(clipboard.?.display, clipboard_atom);
-                if (current_owner != 0 and current_owner != last_clip_owner) {
-                    last_clip_owner = current_owner;
-                    const maybe_text = clipboard.?.captureClipboard(&allocator) catch null;
-                    if (maybe_text) |text| {
-                        defer allocator.free(text);
-                        if (!master.items.contains(text)) {
-                            try master.add(text);
-                            try master.updateTray(&tray);
-                        }
-                    }
+
+        // X11-only fallback polling.
+        if (!use_wayland and now.since(last_poll) >= std.time.ns_per_s) {
+            last_poll = now;
+            const polled = clipboard.?.captureClipboard(&allocator) catch null;
+            defer if (polled) |text| allocator.free(text);
+            if (polled) |text| {
+                if (text.len > 0 and isValidClipboardText(text) and !master.items.contains(text)) {
+                    master.add(text) catch |err| {
+                        std.debug.print("Failed to add polled X11 entry: {any}\n", .{err});
+                    };
+                    master.updateTray(&tray) catch |err| {
+                        std.debug.print("Failed to update tray: {any}\n", .{err});
+                    };
                 }
             }
         }
-        // handle socket commands (same for both backends).
-        if (poll_fds[1].revents & POLLIN != 0) {
-            const conn_fd = std.posix.accept(listener_fd, null, null, 0) catch null;
-            if (conn_fd) |fd| {
-                defer std.posix.close(fd);
-                const bytes_read = try std.posix.read(fd, &conn_buf);
-                const input = conn_buf[0..bytes_read];
-                const command = cmd.parse(input, allocator) catch {
-                    _ = try std.posix.write(fd, "ERR Invalid Command\n");
-                    continue;
-                };
-                try handleCommand(command, &master, &tray, fd, allocator, use_wayland, &wl_copies);
+
+        // Handle socket commands without letting a bad client request kill the daemon.
+        if (ready > 0 and (poll_fds[1].revents & POLLIN != 0)) {
+            const conn_fd = std.posix.accept(listener_fd, null, null, 0) catch |err| {
+                std.debug.print("accept() failed: {any}\n", .{err});
+                continue;
+            };
+            defer std.posix.close(conn_fd);
+            configureSocketTimeouts(conn_fd, 2);
+
+            readRequestFromSocket(conn_fd, &req_buf) catch |err| {
+                std.debug.print("Failed reading client request: {any}\n", .{err});
+                writeAllSocketQuiet(conn_fd, "ERR Failed to read command\n");
+                continue;
+            };
+            if (req_buf.items.len == 0) continue;
+
+            const command = cmd.parse(req_buf.items, allocator) catch {
+                writeAllSocketQuiet(conn_fd, "ERR Invalid Command\n");
+                continue;
+            };
+            defer command.deinit(allocator);
+
+            const action = handleCommand(
+                command,
+                &master,
+                &tray,
+                conn_fd,
+                allocator,
+                use_wayland,
+                &active_wl_copy,
+            ) catch |err| blk: {
+                std.debug.print("Error handling command: {any}\n", .{err});
+                writeAllSocketQuiet(conn_fd, "ERR Internal daemon error\n");
+                break :blk CommandAction.keep_running;
+            };
+
+            if (req_buf.capacity > 64 * 1024) {
+                req_buf.clearAndFree();
             }
+
+            if (action == .exit_daemon) break;
         }
     }
 }
 
 pub fn daemonize(log_path: []const u8, redirect_stdout: bool) !void {
-    // first fork
     const fork_result = try std.posix.fork();
     if (fork_result < 0) return error.ForkFailed;
     if (fork_result > 0) std.posix.exit(0); // Parent exits
-    // start new session
+
     _ = std.os.linux.setsid();
-    // optional second fork (for double-fork daemonization)
-    // const fork_result2 = try std.posix.fork();
-    // if (fork_result2 > 0) std.posix.exit(0); // optional double-fork
-    // redirect stdio to a log file
+
+    if (fs.cwd().openFile("/dev/null", .{ .mode = .read_only })) |devnull| {
+        defer devnull.close();
+        std.posix.dup2(devnull.handle, std.io.getStdIn().handle) catch {};
+    }
+    else |_| {}
+
     const file = try std.fs.cwd().createFile(log_path, .{
         .truncate = true,
         .read = true,
     });
     const fd = file.handle;
-    try std.posix.dup2(fd, std.io.getStdIn().handle);
     try std.posix.dup2(fd, std.io.getStdErr().handle);
     if (redirect_stdout) {
         try std.posix.dup2(fd, std.io.getStdOut().handle);
     }
-    // optionally: chdir to root to avoid blocking filesystem unmounts
+    if (fd > 2) {
+        file.close();
+    }
+
     try std.posix.chdir("/");
 }
 
-fn handleCommand(
+pub const CommandAction = enum {
+    keep_running,
+    exit_daemon,
+};
+
+fn setSystemClipboard(
+    val: []const u8,
+    conn_fd: std.posix.fd_t,
+    allocator: std.mem.Allocator,
+    use_wayland: bool,
+    active_wl_copy: *?std.posix.pid_t,
+) !void {
+    if (use_wayland) {
+        wl.setClipboard(allocator, val, active_wl_copy) catch |err| {
+            std.debug.print("wl-copy failed: {any}\n", .{err});
+        };
+    }
+    else {
+        const pid = try std.posix.fork();
+        if (pid == 0) {
+            std.posix.close(conn_fd);
+            try daemonize("/tmp/zclip-set.log", false);
+            var cb2 = try cb.ClipboardContext.init();
+            defer cb2.deinit();
+            try cb.ClipboardContext.setClipboard(&cb2, val);
+            std.posix.exit(0);
+        }
+        // Reap the intermediate fork immediately (daemonize exits it right away).
+        while (true) {
+            const wrc = std.c.waitpid(pid, null, 0);
+            if (wrc >= 0) break;
+            if (std.posix.errno(wrc) != .INTR) break;
+        }
+    }
+}
+
+fn executeGet(
+    idx: usize,
+    master: *storage.MasterList,
+    tray: *storage.Tray,
+    conn_fd: std.posix.fd_t,
+    allocator: std.mem.Allocator,
+    use_wayland: bool,
+    active_wl_copy: *?std.posix.pid_t,
+) !void {
+    if (tray.items.items.len != master.items.count()) {
+        try master.updateTray(tray);
+    }
+    if (tray.items.items.len == 0) {
+        writeAllSocketQuiet(conn_fd, "ERR No items in tray\n");
+        return;
+    }
+    const clamped = if (idx == 0) 1
+     else @min(idx, tray.items.items.len);
+    const val = tray.items.items[clamped - 1];
+    writeAllSocketQuiet(conn_fd, val);
+    writeAllSocketQuiet(conn_fd, "\n");
+    try setSystemClipboard(val, conn_fd, allocator, use_wayland, active_wl_copy);
+}
+
+pub fn handleCommand(
     command: cmd.Command,
     master: *storage.MasterList,
     tray: *storage.Tray,
     conn_fd: std.posix.fd_t,
     allocator: std.mem.Allocator,
     use_wayland: bool,
-    wl_copies: *std.ArrayList(std.process.Child),
-) !void {
+    active_wl_copy: *?std.posix.pid_t,
+) !CommandAction {
     switch (command) {
         .Push => |val| {
+            if (!isValidClipboardText(val)) {
+                writeAllSocketQuiet(conn_fd, "ERR Invalid UTF-8 clipboard entry\n");
+                return .keep_running;
+            }
             try master.add(val);
-            master.*.allocator.free(val);
             try master.updateTray(tray);
-            // prints the copied text
-            try handleCommand(cmd.Command.Last, master, tray, conn_fd, allocator, use_wayland, wl_copies);
+
+            // Find the pushed value's 1-based position so even re-pushing an
+            // existing item updates the system clipboard to `val`.
+            var target_index: usize = tray.items.items.len;
+            for (tray.items.items, 0..) |item, i| {
+                if (std.mem.eql(u8, item, val)) {
+                    target_index = i + 1;
+                    break;
+                }
+            }
+            try executeGet(target_index, master, tray, conn_fd, allocator, use_wayland, active_wl_copy);
         },
         .List => |maybeVal| {
             var showAll = false;
@@ -287,17 +538,23 @@ fn handleCommand(
                     showAll = true;
                 }
             }
-            const mb: usize = if (showAll) 100 else 10;
-            var stream = std.io.fixedBufferStream(allocator.alloc(u8, 1024 * 1024 * mb) catch return); // temp buffer
-            defer allocator.free(stream.buffer);
-            // items will be displayed starting from 1
+
             try master.updateTray(tray);
-            var i: u16 = 0;
-            for (tray.items.items) |item| {
+            var out = std.ArrayList(u8).init(allocator);
+            defer out.deinit();
+            const writer = out.writer();
+
+            const maxLines: usize = 10;
+            for (tray.items.items, 0..) |item, i| {
+                if (showAll) {
+                    try writer.print("{d}: {s}\n", .{ i + 1, item });
+                    continue;
+                }
+
                 var line_it = std.mem.splitScalar(u8, item, '\n');
                 var limited_lines = std.ArrayList([]const u8).init(allocator);
                 defer limited_lines.deinit();
-                const maxLines = 10;
+
                 var count: usize = 0;
                 while (line_it.next()) |line| : (count += 1) {
                     if (count < maxLines) {
@@ -307,116 +564,94 @@ fn handleCommand(
                         break;
                     }
                 }
-                var total_lines = count; // includes the ones we’ve seen
-                while (line_it.next() != null) : (total_lines += 1) {} // count remaining
-                if (total_lines > maxLines and !showAll) {
+                var total_lines = count;
+                while (line_it.next() != null) : (total_lines += 1) {}
+
+                if (total_lines > maxLines) {
                     const head = try std.mem.join(allocator, "\n", limited_lines.items);
                     defer allocator.free(head);
-                    try stream.writer().print(
+                    try writer.print(
                         "{d}: {s}\n({d} more lines...)\n",
                         .{ i + 1, head, total_lines - maxLines },
                     );
                 }
                 else {
-                    try stream.writer().print("{d}: {s}\n", .{ i + 1, item });
+                    try writer.print("{d}: {s}\n", .{ i + 1, item });
                 }
-                i += 1;
             }
-            _ = try std.posix.write(conn_fd, stream.getWritten());
+            writeAllSocketQuiet(conn_fd, out.items);
         },
         .Get => |idx| {
-            var index = idx;
-            if (idx <= 0) index = 1 else if (idx >= tray.items.items.len) index = tray.items.items.len;
-            index -= 1;
-            const val = tray.items.items[index];
-            _ = try std.posix.write(conn_fd, val);
-            _ = try std.posix.write(conn_fd, "\n");
-            if (use_wayland) {
-                const copy_child = wl.setClipboard(allocator, val) catch |err| {
-                    std.debug.print("wl-copy failed: {any}\n", .{err});
-                    return;
-                };
-                // track the child so it is killed on daemon shutdown;
-                // the SIGCHLD handler reaps it early when another app
-                //   takes the selection.
-                wl_copies.append(copy_child) catch {};
-            }
-            else {
-                // fork a child that temporarily owns the X11 selection.
-                if (try std.posix.fork() == 0) {
-                    std.posix.close(conn_fd);
-                    try daemonize("/tmp/zclip-set.log", false);
-                    var cb2 = try cb.ClipboardContext.init();
-                    defer cb2.deinit();
-                    try cb.ClipboardContext.setClipboard(&cb2, val);
-                    std.posix.exit(0);
-                }
-            }
+            try executeGet(idx, master, tray, conn_fd, allocator, use_wayland, active_wl_copy);
         },
         .Pipe => {
-            // NOOP when handled here; the logic lives in main
+            // Handled on the CLI side in main.zig.
         },
         .Clear => {
-            tray.*.items.items.len = 0;
-            var it = master.*.items.iterator();
-            while (it.next()) |item| {
-                master.*.allocator.free(item.key_ptr.*);
-            }
-            master.*.items.clearRetainingCapacity();
-            master.*.latest = 0;
-            _ = try std.posix.write(conn_fd, "OK Cleared\n");
+            master.clear(tray);
+            writeAllSocketQuiet(conn_fd, "OK Cleared\n");
         },
         .Exit => {
-            _ = try std.posix.write(conn_fd, "Goodbye\n");
-            try fs.cwd().deleteFile("/tmp/zclip.sock");
+            writeAllSocketQuiet(conn_fd, "Goodbye\n");
             std.debug.print("Shutting down zclip daemon\n", .{});
-            return error.Exit;
+            return .exit_daemon;
         },
         .Help => {
-            _ = try std.posix.write(conn_fd, HELP_MSG);
+            writeAllSocketQuiet(conn_fd, HELP_MSG);
         },
         .On => {
-            _ = try std.posix.write(conn_fd, "true\n");
+            writeAllSocketQuiet(conn_fd, "true\n");
         },
         .Len => {
+            if (tray.items.items.len != master.items.count()) {
+                try master.updateTray(tray);
+            }
             const msg = try std.fmt.allocPrint(allocator, "{d}\n", .{tray.items.items.len});
             defer allocator.free(msg);
-            _ = try std.posix.write(conn_fd, msg);
+            writeAllSocketQuiet(conn_fd, msg);
         },
         .Reset => {
-            try master.items.put("", master.latest);
-            try master.updateTray(tray);
-            if (tray.items.items.len == 0) {
-                _ = try std.posix.write(conn_fd, "ERR No items in tray\n");
-                return;
+            if (use_wayland) {
+                wl.clearClipboard(allocator, active_wl_copy);
             }
-            // .Get = 10000 will wrap to the last valid index in the current list
-            // (unless someone manages to fit 10000 unique items in their list without an OOM error)
-            try handleCommand(cmd.Command{ .Get = 10000 }, master, tray, conn_fd, allocator, use_wayland, wl_copies);
-            tray.*.items.items.len = 0;
-            master.*.items.clearRetainingCapacity();
-            master.*.latest = 0;
+            else {
+                try setSystemClipboard("", conn_fd, allocator, false, active_wl_copy);
+            }
+            master.clear(tray);
+            writeAllSocketQuiet(conn_fd, "OK Reset\n");
         },
         .Last => {
-            try handleCommand(cmd.Command{ .Get = 10000 }, master, tray, conn_fd, allocator, use_wayland, wl_copies);
+            if (tray.items.items.len != master.items.count()) {
+                try master.updateTray(tray);
+            }
+            try executeGet(tray.items.items.len, master, tray, conn_fd, allocator, use_wayland, active_wl_copy);
         },
         .Save => {
-            var db = try storage.DB.init();
-            db.saveEntries(master) catch {
-                _ = try std.posix.write(conn_fd, "ERR Unable to create persistent storage\n");
-                return;
+            var db = storage.DB.init() catch {
+                writeAllSocketQuiet(conn_fd, "ERR Unable to open persistent storage\n");
+                return .keep_running;
             };
-            _ = try std.posix.write(conn_fd, "OK\n");
+            defer db.deinit();
+            db.saveEntries(master) catch {
+                writeAllSocketQuiet(conn_fd, "ERR Unable to create persistent storage\n");
+                return .keep_running;
+            };
+            writeAllSocketQuiet(conn_fd, "OK\n");
         },
         .Load => {
-            var db = try storage.DB.init();
-            db.loadEntries(master, allocator) catch {
-                _ = try std.posix.write(conn_fd, "ERR No saved entries found\n");
-                return;
+            var db = storage.DB.init() catch {
+                writeAllSocketQuiet(conn_fd, "ERR No saved entries found\n");
+                return .keep_running;
             };
-            _ = try std.posix.write(conn_fd, "OK\n");
+            defer db.deinit();
+            db.loadEntries(master, tray, allocator) catch {
+                writeAllSocketQuiet(conn_fd, "ERR No saved entries found\n");
+                return .keep_running;
+            };
+            writeAllSocketQuiet(conn_fd, "OK\n");
         },
     }
+    return .keep_running;
 }
 
 pub fn safeToStartDaemon() !bool {
@@ -428,38 +663,93 @@ pub fn safeToStartDaemon() !bool {
     }
     else |err| {
         if (err != error.FileNotFound) return false;
-        // it's safe to proceed — no existing socket
         return true;
     }
-    return false;
 }
 
 pub fn sendCommandToDaemon(command: cmd.Command) !void {
+    const alloc = std.heap.c_allocator;
     const socket_path = "/tmp/zclip.sock";
-    // create socket
+
     const fd = try std.posix.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0);
     defer std.posix.close(fd);
-    // prepare address
+    configureSocketTimeouts(fd, 10);
+
     const sockaddr = makeSockAddrUn(socket_path);
     const sockaddr_ptr = @as(*const std.posix.sockaddr, @ptrCast(&sockaddr));
     const sockaddr_len = @as(std.posix.socklen_t, @intCast(@sizeOf(sockaddr_un)));
-    // connect to daemon
+
     try std.posix.connect(fd, sockaddr_ptr, sockaddr_len);
-    // send command
-    const msg = cmd.toSocketMessage(command);
-    _ = try std.posix.write(fd, msg);
-    // optionally: read a response
-    var buf: [1024 * 1024]u8 = undefined;
-    const n = try std.posix.read(fd, &buf);
-    const response = buf[0..n];
-    std.debug.print("Daemon responded:\n{s}\n", .{response});
-}
 
-fn handle_sigchld(_: c_int) callconv(.C) void {
-    // loop to reap all dead children
+    const msg = try cmd.toSocketMessage(command, alloc);
+    defer alloc.free(msg);
+    try writeAllFd(fd, msg);
+    std.posix.shutdown(fd, .send) catch {};
+
+    var response = std.ArrayList(u8).init(alloc);
+    defer response.deinit();
+    var buf: [64 * 1024]u8 = undefined;
     while (true) {
-        const pid = std.c.waitpid(-1, null, std.c.W.NOHANG);
-        if (pid <= 0) break;
+        const n = try std.posix.read(fd, &buf);
+        if (n == 0) break;
+        try response.appendSlice(buf[0..n]);
     }
+    std.debug.print("Daemon responded:\n{s}\n", .{response.items});
 }
 
+test "consumeWaylandAccum handles partial reads, multiple frames, and rejects invalid UTF-8" {
+    const allocator = std.testing.allocator;
+    var master = storage.MasterList.init(allocator);
+    defer master.deinit();
+    var tray = storage.Tray.init(allocator);
+    defer tray.deinit();
+    var wl_accum = std.ArrayList(u8).init(allocator);
+    defer wl_accum.deinit();
+
+    // Partial chunk without trailing NUL should remain buffered.
+    try wl_accum.appendSlice("hello ");
+    try consumeWaylandAccum(&wl_accum, &master, &tray);
+    try std.testing.expectEqual(@as(usize, 0), tray.items.items.len);
+
+    // Finish first entry, include invalid UTF-8 binary entry, and start a third entry.
+    try wl_accum.appendSlice("world\n\x00\x89PNG\xff\xfe\x00second\x00partial");
+    try consumeWaylandAccum(&wl_accum, &master, &tray);
+
+    try std.testing.expectEqual(@as(usize, 2), tray.items.items.len);
+    try std.testing.expectEqualStrings("hello world", tray.items.items[0]);
+    try std.testing.expectEqualStrings("second", tray.items.items[1]);
+    try std.testing.expectEqualStrings("partial", wl_accum.items);
+}
+
+test "handleCommand handles empty tray get/last, clear, and large list without leaks or underflow" {
+    const allocator = std.testing.allocator;
+    var master = storage.MasterList.init(allocator);
+    defer master.deinit();
+    var tray = storage.Tray.init(allocator);
+    defer tray.deinit();
+    var active_wl_copy: ?std.posix.pid_t = null;
+
+    const pipe_fds = try std.posix.pipe();
+    defer std.posix.close(pipe_fds[0]);
+    defer std.posix.close(pipe_fds[1]);
+
+    // Empty tray `.Get` and `.Last` must not underflow or panic.
+    _ = try handleCommand(.{ .Get = 0 }, &master, &tray, pipe_fds[1], allocator, true, &active_wl_copy);
+    _ = try handleCommand(.Last, &master, &tray, pipe_fds[1], allocator, true, &active_wl_copy);
+
+    var read_buf: [256]u8 = undefined;
+    const n = try std.posix.read(pipe_fds[0], &read_buf);
+    try std.testing.expectEqualStrings("ERR No items in tray\nERR No items in tray\n", read_buf[0..n]);
+
+    // Populate entries and verify `.List` + `.Clear` keep memory valid.
+    try master.add("item-one");
+    try master.add("item-two");
+    _ = try handleCommand(.{ .List = null }, &master, &tray, pipe_fds[1], allocator, true, &active_wl_copy);
+    const n2 = try std.posix.read(pipe_fds[0], &read_buf);
+    try std.testing.expectEqualStrings("1: item-one\n2: item-two\n", read_buf[0..n2]);
+
+    _ = try handleCommand(.Clear, &master, &tray, pipe_fds[1], allocator, true, &active_wl_copy);
+    const n3 = try std.posix.read(pipe_fds[0], &read_buf);
+    try std.testing.expectEqualStrings("OK Cleared\n", read_buf[0..n3]);
+    try std.testing.expectEqual(@as(usize, 0), tray.items.items.len);
+}
