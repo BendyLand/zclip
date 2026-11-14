@@ -111,8 +111,37 @@ fn readRequestFromSocket(fd: std.posix.fd_t, buf: *std.ArrayList(u8)) !void {
 
 pub fn isValidClipboardText(text: []const u8) bool {
     if (text.len > MAX_CLIPBOARD_ENTRY_BYTES) return false;
-    if (std.mem.indexOfScalar(u8, text, 0) != null) return false;
+    for (text) |b| {
+        // Reject NUL, DEL, and binary C0 control bytes (allow \t, \n, \r, and ESC).
+        if (b == 0x7f) return false;
+        if (b < 0x20 and b != '\t' and b != '\n' and b != '\r' and b != 0x1b) {
+            return false;
+        }
+    }
     return std.unicode.utf8ValidateSlice(text);
+}
+
+fn writeSanitizedForTerminal(writer: anytype, text: []const u8) !void {
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const b = text[i];
+        if (b == 0x1b) {
+            // Skip CSI escape sequences (\x1b[...<final>) so `zclip list` never
+            // scrambles the user's terminal when an entry contains ANSI codes.
+            if (i + 1 < text.len and text[i + 1] == '[') {
+                i += 2;
+                while (i < text.len and (text[i] < 0x40 or text[i] > 0x7e)) : (i += 1) {}
+                continue;
+            }
+            continue;
+        }
+        if (b == '\r') {
+            if (i + 1 < text.len and text[i + 1] == '\n') continue;
+            try writer.writeByte(' ');
+            continue;
+        }
+        try writer.writeByte(b);
+    }
 }
 
 /// Process all complete `\x00`-terminated entries currently buffered in `wl_accum`.
@@ -123,29 +152,28 @@ pub fn consumeWaylandAccum(
 ) !void {
     var offset: usize = 0;
     var modified = false;
+    defer {
+        if (offset > 0) {
+            const leftover = wl_accum.items[offset..];
+            std.mem.copyForwards(u8, wl_accum.items[0..leftover.len], leftover);
+            wl_accum.shrinkRetainingCapacity(leftover.len);
+        }
+        if (wl_accum.items.len > MAX_CLIPBOARD_ENTRY_BYTES) {
+            wl_accum.clearAndFree();
+        }
+        else if (wl_accum.items.len == 0 and wl_accum.capacity > 64 * 1024) {
+            wl_accum.clearAndFree();
+        }
+    }
 
     while (std.mem.indexOfScalarPos(u8, wl_accum.items, offset, 0)) |null_pos| {
         const chunk = wl_accum.items[offset..null_pos];
+        offset = null_pos + 1;
         const text = std.mem.trimRight(u8, chunk, "\n");
         if (text.len > 0 and isValidClipboardText(text) and !master.items.contains(text)) {
             try master.add(text);
             modified = true;
         }
-        offset = null_pos + 1;
-    }
-
-    if (offset > 0) {
-        const leftover = wl_accum.items[offset..];
-        std.mem.copyForwards(u8, wl_accum.items[0..leftover.len], leftover);
-        wl_accum.shrinkRetainingCapacity(leftover.len);
-    }
-
-    // Prevent an oversized invalid/unterminated payload from growing unboundedly in RAM.
-    if (wl_accum.items.len > MAX_CLIPBOARD_ENTRY_BYTES) {
-        wl_accum.clearAndFree();
-    }
-    else if (wl_accum.items.len == 0 and wl_accum.capacity > 64 * 1024) {
-        wl_accum.clearAndFree();
     }
 
     if (modified) {
@@ -202,10 +230,11 @@ pub fn runDaemon(allocator: std.mem.Allocator, use_wayland: bool) !void {
     try std.posix.bind(listener_fd, sockaddr_ptr, sockaddr_len);
     defer fs.cwd().deleteFile(socket_path) catch {};
     try std.posix.listen(listener_fd, 16);
-    std.debug.print("Daemon listening on {s} (backend: {s})\n", .{
+    std.debug.print("Daemon listening on {s} (backend: {s}, pid: {d})\n", .{
         socket_path,
         if (use_wayland) "wayland"
          else "x11",
+        std.os.linux.getpid(),
     });
 
     // X11-only: set up XFixes selection-change notifications.
@@ -547,7 +576,9 @@ pub fn handleCommand(
             const maxLines: usize = 10;
             for (tray.items.items, 0..) |item, i| {
                 if (showAll) {
-                    try writer.print("{d}: {s}\n", .{ i + 1, item });
+                    try writer.print("{d}: ", .{i + 1});
+                    try writeSanitizedForTerminal(writer, item);
+                    try writer.writeByte('\n');
                     continue;
                 }
 
@@ -570,13 +601,14 @@ pub fn handleCommand(
                 if (total_lines > maxLines) {
                     const head = try std.mem.join(allocator, "\n", limited_lines.items);
                     defer allocator.free(head);
-                    try writer.print(
-                        "{d}: {s}\n({d} more lines...)\n",
-                        .{ i + 1, head, total_lines - maxLines },
-                    );
+                    try writer.print("{d}: ", .{i + 1});
+                    try writeSanitizedForTerminal(writer, head);
+                    try writer.print("\n({d} more lines...)\n", .{total_lines - maxLines});
                 }
                 else {
-                    try writer.print("{d}: {s}\n", .{ i + 1, item });
+                    try writer.print("{d}: ", .{i + 1});
+                    try writeSanitizedForTerminal(writer, item);
+                    try writer.writeByte('\n');
                 }
             }
             writeAllSocketQuiet(conn_fd, out.items);

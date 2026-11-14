@@ -33,12 +33,7 @@ pub fn main() !void {
                 std.debug.print("Failed to daemonize: {any}\n", .{err});
                 return;
             };
-            var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-            defer {
-                const status = gpa.deinit();
-                if (status == .leak) std.debug.print("LEAKS DETECTED\n", .{});
-            }
-            try daemon.runDaemon(gpa.allocator(), use_wayland);
+            try daemon.runDaemon(std.heap.c_allocator, use_wayland);
         }
     }
     else {
