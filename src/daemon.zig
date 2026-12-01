@@ -583,19 +583,9 @@ pub fn handleCommand(
                 writeAllSocketQuiet(conn_fd, "ERR Invalid UTF-8 clipboard entry\n");
                 return .keep_running;
             }
-            try master.add(val);
+            try master.push(val);
             try master.updateTray(tray);
-
-            // Find the pushed value's 1-based position so even re-pushing an
-            // existing item updates the system clipboard to `val`.
-            var target_index: usize = tray.items.items.len;
-            for (tray.items.items, 0..) |item, i| {
-                if (std.mem.eql(u8, item, val)) {
-                    target_index = i + 1;
-                    break;
-                }
-            }
-            try executeGet(target_index, master, tray, conn_fd, allocator, use_wayland, active_wl_copy);
+            try executeGet(tray.items.items.len, master, tray, conn_fd, allocator, use_wayland, active_wl_copy);
         },
         .List => |maybeVal| {
             var showAll = false;
@@ -838,4 +828,40 @@ test "handleCommand handles empty tray get/last, clear, and large list without l
     const n3 = try std.posix.read(pipe_fds[0], &read_buf);
     try std.testing.expectEqualStrings("OK Cleared\n", read_buf[0..n3]);
     try std.testing.expectEqual(@as(usize, 0), tray.items.items.len);
+}
+
+test "handleCommand Push promotes existing entry and updates tray order for pipe/last" {
+    const allocator = std.testing.allocator;
+    var master = storage.MasterList.init(allocator);
+    defer master.deinit();
+    var tray = storage.Tray.init(allocator);
+    defer tray.deinit();
+    var active_wl_copy: ?std.posix.pid_t = null;
+    defer wl.stopActiveCopy(&active_wl_copy);
+
+    const pipe_fds = try std.posix.pipe2(.{ .CLOEXEC = true });
+    defer std.posix.close(pipe_fds[0]);
+    defer std.posix.close(pipe_fds[1]);
+
+    var read_buf: [256]u8 = undefined;
+
+    _ = try handleCommand(.{ .Push = "test" }, &master, &tray, pipe_fds[1], allocator, true, &active_wl_copy);
+    const n1 = try std.posix.read(pipe_fds[0], &read_buf);
+    try std.testing.expectEqualStrings("test\n", read_buf[0..n1]);
+
+    _ = try handleCommand(.{ .Push = "test2" }, &master, &tray, pipe_fds[1], allocator, true, &active_wl_copy);
+    const n2 = try std.posix.read(pipe_fds[0], &read_buf);
+    try std.testing.expectEqualStrings("test2\n", read_buf[0..n2]);
+
+    _ = try handleCommand(.{ .Push = "test" }, &master, &tray, pipe_fds[1], allocator, true, &active_wl_copy);
+    const n3 = try std.posix.read(pipe_fds[0], &read_buf);
+    try std.testing.expectEqualStrings("test\n", read_buf[0..n3]);
+
+    _ = try handleCommand(.{ .List = null }, &master, &tray, pipe_fds[1], allocator, true, &active_wl_copy);
+    const n4 = try std.posix.read(pipe_fds[0], &read_buf);
+    try std.testing.expectEqualStrings("1: test2\n2: test\n", read_buf[0..n4]);
+
+    _ = try handleCommand(.Last, &master, &tray, pipe_fds[1], allocator, true, &active_wl_copy);
+    const n5 = try std.posix.read(pipe_fds[0], &read_buf);
+    try std.testing.expectEqualStrings("test\n", read_buf[0..n5]);
 }

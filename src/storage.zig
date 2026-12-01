@@ -102,6 +102,11 @@ pub const MasterList = struct {
         self.latest +|= 1;
     }
 
+    /// Add `value` if new, or promote it to the most recent index (`latest`) if it already exists.
+    pub fn push(self: *MasterList, value: []const u8) !void {
+        return self.set(value, self.latest);
+    }
+
     pub fn set(self: *MasterList, key: []const u8, value: usize) !void {
         if (self.items.getPtr(key)) |existing_val| {
             existing_val.* = value;
@@ -428,4 +433,30 @@ test "DB load filters corrupted rows, normalizes duplicate IDs, and keeps state 
         try std.testing.expectEqualStrings("dup-b", tray.items.items[2]);
         try std.testing.expectEqual(@as(usize, 3), master.latest);
     }
+}
+
+test "MasterList.push promotes existing entry to end of tray without duplicating" {
+    const allocator = std.testing.allocator;
+    var master = MasterList.init(allocator);
+    defer master.deinit();
+    var tray = Tray.init(allocator);
+    defer tray.deinit();
+
+    try master.push("test");
+    try master.updateTray(&tray);
+    try std.testing.expectEqual(@as(usize, 1), tray.items.items.len);
+    try std.testing.expectEqualStrings("test", tray.items.items[0]);
+
+    try master.push("test2");
+    try master.updateTray(&tray);
+    try std.testing.expectEqual(@as(usize, 2), tray.items.items.len);
+    try std.testing.expectEqualStrings("test", tray.items.items[0]);
+    try std.testing.expectEqualStrings("test2", tray.items.items[1]);
+
+    // Re-pushing "test" must promote it to the latest position in tray.
+    try master.push("test");
+    try master.updateTray(&tray);
+    try std.testing.expectEqual(@as(usize, 2), tray.items.items.len);
+    try std.testing.expectEqualStrings("test2", tray.items.items[0]);
+    try std.testing.expectEqualStrings("test", tray.items.items[1]);
 }
