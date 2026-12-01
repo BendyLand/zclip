@@ -52,14 +52,14 @@ pub fn main() !void {
             var stdin_reader = std.io.getStdIn().reader();
             const raw = try stdin_reader.readAllAlloc(cli_alloc, MAX_STDIN_BYTES);
             stdin_buf = raw;
-            const value = std.mem.trimRight(u8, raw, " \n");
+            const value = std.mem.trimRight(u8, raw, " \r\n");
             command = cmd.Command{ .Push = value };
         }
         else if (std.mem.eql(u8, arg, "pipe")) {
             var stdin_reader = std.io.getStdIn().reader();
             const raw = try stdin_reader.readAllAlloc(cli_alloc, MAX_STDIN_BYTES);
             stdin_buf = raw;
-            const value = std.mem.trimRight(u8, raw, " \n");
+            const value = std.mem.trimRight(u8, raw, " \r\n");
             daemon.sendCommandToDaemon(.{ .Push = value }) catch |err| {
                 std.debug.print("Unable to send `push` command to daemon: {any}\n", .{err});
                 std.posix.exit(1);
