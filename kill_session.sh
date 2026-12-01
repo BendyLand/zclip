@@ -1,15 +1,15 @@
 #!/bin/bash
 
-pids=$(pgrep -f "^./zig-out/bin/zclip$")
+pids=$(pgrep -x zclip)
 if [ -n "$pids" ]; then
     for id in $pids; do
         echo "Killing $id"
-        kill $id;
+        kill "$id"
     done
     echo "Session killed"
 else
     echo "No zclip daemon running"
 fi
 
-rm /tmp/zclip.sock
+rm -f /tmp/zclip.sock
 

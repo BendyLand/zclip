@@ -23,7 +23,7 @@ pub const HELP_MSG =
     \\  len              - Print the number of saved entries.
     \\  on               - Prints whether or not the daemon is already running.
     \\  save             - Save all currently saved entries to persistent storage.
-    \\                     (stored in /tmp/zclip.db)
+    \\                     (stored in $XDG_DATA_HOME/zclip/zclip.db or ~/.local/share/zclip/zclip.db)
     \\  load             - Load saved entries from persistent storage into memory.
     \\  clear            - Remove all saved items from the list.
     \\                     (Note: the current system clipboard becomes the new first entry.)
@@ -40,9 +40,10 @@ pub const HELP_MSG =
 ;
 
 const MAX_SOCKET_MSG_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CLIPBOARD_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CLIPBOARD_ENTRY_BYTES: usize = storage.MAX_CLIPBOARD_ENTRY_BYTES;
 
 var shutdown_requested = std.atomic.Value(bool).init(false);
+var daemon_listener_fd: std.posix.fd_t = -1;
 
 fn handleShutdownSignal(_: c_int) callconv(.C) void {
     shutdown_requested.store(true, .release);
@@ -110,15 +111,7 @@ fn readRequestFromSocket(fd: std.posix.fd_t, buf: *std.ArrayList(u8)) !void {
 }
 
 pub fn isValidClipboardText(text: []const u8) bool {
-    if (text.len > MAX_CLIPBOARD_ENTRY_BYTES) return false;
-    for (text) |b| {
-        // Reject NUL, DEL, and binary C0 control bytes (allow \t, \n, \r, and ESC).
-        if (b == 0x7f) return false;
-        if (b < 0x20 and b != '\t' and b != '\n' and b != '\r' and b != 0x1b) {
-            return false;
-        }
-    }
-    return std.unicode.utf8ValidateSlice(text);
+    return storage.isValidClipboardText(text);
 }
 
 fn writeSanitizedForTerminal(writer: anytype, text: []const u8) !void {
@@ -145,8 +138,11 @@ fn writeSanitizedForTerminal(writer: anytype, text: []const u8) !void {
 }
 
 /// Process all complete `\x00`-terminated entries currently buffered in `wl_accum`.
+/// If an entry exceeds `MAX_CLIPBOARD_ENTRY_BYTES`, `discard_until_nul` stays set until
+/// its terminating `\x00` arrives so its trailing bytes are never stored as a partial entry.
 pub fn consumeWaylandAccum(
     wl_accum: *std.ArrayList(u8),
+    discard_until_nul: *bool,
     master: *storage.MasterList,
     tray: *storage.Tray,
 ) !void {
@@ -159,6 +155,7 @@ pub fn consumeWaylandAccum(
             wl_accum.shrinkRetainingCapacity(leftover.len);
         }
         if (wl_accum.items.len > MAX_CLIPBOARD_ENTRY_BYTES) {
+            discard_until_nul.* = true;
             wl_accum.clearAndFree();
         }
         else if (wl_accum.items.len == 0 and wl_accum.capacity > 64 * 1024) {
@@ -166,10 +163,21 @@ pub fn consumeWaylandAccum(
         }
     }
 
+    if (discard_until_nul.*) {
+        if (std.mem.indexOfScalar(u8, wl_accum.items, 0)) |first_nul| {
+            offset = first_nul + 1;
+            discard_until_nul.* = false;
+        }
+        else {
+            wl_accum.clearAndFree();
+            return;
+        }
+    }
+
     while (std.mem.indexOfScalarPos(u8, wl_accum.items, offset, 0)) |null_pos| {
         const chunk = wl_accum.items[offset..null_pos];
         offset = null_pos + 1;
-        const text = std.mem.trimRight(u8, chunk, "\n");
+        const text = std.mem.trimRight(u8, chunk, "\r\n");
         if (text.len > 0 and isValidClipboardText(text) and !master.items.contains(text)) {
             try master.add(text);
             modified = true;
@@ -222,8 +230,16 @@ pub fn runDaemon(allocator: std.mem.Allocator, use_wayland: bool) !void {
     defer master.deinit();
 
     const socket_path = "/tmp/zclip.sock";
-    const listener_fd = try std.posix.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0);
-    defer std.posix.close(listener_fd);
+    const listener_fd = try std.posix.socket(
+        std.posix.AF.UNIX,
+        std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC,
+        0,
+    );
+    daemon_listener_fd = listener_fd;
+    defer {
+        daemon_listener_fd = -1;
+        std.posix.close(listener_fd);
+    }
     const sockaddr = makeSockAddrUn(socket_path);
     const sockaddr_ptr = @as(*const std.posix.sockaddr, @ptrCast(&sockaddr));
     const sockaddr_len = @as(std.posix.socklen_t, @intCast(@sizeOf(sockaddr_un)));
@@ -281,6 +297,7 @@ pub fn runDaemon(allocator: std.mem.Allocator, use_wayland: bool) !void {
 
     var wl_accum = std.ArrayList(u8).init(allocator);
     defer wl_accum.deinit();
+    var wl_discard_until_nul = false;
 
     var req_buf = std.ArrayList(u8).init(allocator);
     defer req_buf.deinit();
@@ -328,14 +345,36 @@ pub fn runDaemon(allocator: std.mem.Allocator, use_wayland: bool) !void {
                         watcher_exited = true;
                         break;
                     }
-                    wl_accum.appendSlice(read_buf[0..n]) catch |err| {
-                        std.debug.print("Failed to buffer Wayland clipboard data: {any}\n", .{err});
-                        wl_accum.clearAndFree();
-                        break;
-                    };
+                    var slice: []const u8 = read_buf[0..n];
+                    if (wl_discard_until_nul) {
+                        if (std.mem.indexOfScalar(u8, slice, 0)) |nul_pos| {
+                            wl_discard_until_nul = false;
+                            slice = slice[nul_pos + 1 ..];
+                        }
+                        else {
+                            continue;
+                        }
+                    }
+                    if (slice.len > 0) {
+                        wl_accum.appendSlice(slice) catch |err| {
+                            std.debug.print("Failed to buffer Wayland clipboard data: {any}\n", .{err});
+                            wl_accum.clearAndFree();
+                            if (std.mem.lastIndexOfScalar(u8, slice, 0)) |last_nul| {
+                                wl_discard_until_nul = false;
+                                wl_accum.appendSlice(slice[last_nul + 1 ..]) catch {
+                                    wl_accum.clearAndFree();
+                                    wl_discard_until_nul = true;
+                                };
+                            }
+                            else {
+                                wl_discard_until_nul = true;
+                            }
+                            break;
+                        };
+                    }
                 }
 
-                consumeWaylandAccum(&wl_accum, &master, &tray) catch |err| {
+                consumeWaylandAccum(&wl_accum, &wl_discard_until_nul, &master, &tray) catch |err| {
                     std.debug.print("Failed to store Wayland clipboard entry: {any}\n", .{err});
                 };
 
@@ -394,7 +433,7 @@ pub fn runDaemon(allocator: std.mem.Allocator, use_wayland: bool) !void {
 
         // Handle socket commands without letting a bad client request kill the daemon.
         if (ready > 0 and (poll_fds[1].revents & POLLIN != 0)) {
-            const conn_fd = std.posix.accept(listener_fd, null, null, 0) catch |err| {
+            const conn_fd = std.posix.accept(listener_fd, null, null, std.posix.SOCK.CLOEXEC) catch |err| {
                 std.debug.print("accept() failed: {any}\n", .{err});
                 continue;
             };
@@ -487,6 +526,9 @@ fn setSystemClipboard(
         const pid = try std.posix.fork();
         if (pid == 0) {
             std.posix.close(conn_fd);
+            if (daemon_listener_fd >= 0) {
+                std.posix.close(daemon_listener_fd);
+            }
             try daemonize("/tmp/zclip-set.log", false);
             var cb2 = try cb.ClipboardContext.init();
             defer cb2.deinit();
@@ -537,7 +579,7 @@ pub fn handleCommand(
 ) !CommandAction {
     switch (command) {
         .Push => |val| {
-            if (!isValidClipboardText(val)) {
+            if (val.len == 0 or !isValidClipboardText(val)) {
                 writeAllSocketQuiet(conn_fd, "ERR Invalid UTF-8 clipboard entry\n");
                 return .keep_running;
             }
@@ -586,17 +628,13 @@ pub fn handleCommand(
                 var limited_lines = std.ArrayList([]const u8).init(allocator);
                 defer limited_lines.deinit();
 
-                var count: usize = 0;
-                while (line_it.next()) |line| : (count += 1) {
-                    if (count < maxLines) {
+                var total_lines: usize = 0;
+                while (line_it.next()) |line| {
+                    total_lines += 1;
+                    if (limited_lines.items.len < maxLines) {
                         try limited_lines.append(line);
                     }
-                    else {
-                        break;
-                    }
                 }
-                var total_lines = count;
-                while (line_it.next() != null) : (total_lines += 1) {}
 
                 if (total_lines > maxLines) {
                     const head = try std.mem.join(allocator, "\n", limited_lines.items);
@@ -659,7 +697,7 @@ pub fn handleCommand(
             try executeGet(tray.items.items.len, master, tray, conn_fd, allocator, use_wayland, active_wl_copy);
         },
         .Save => {
-            var db = storage.DB.init() catch {
+            var db = storage.DB.initForSave(allocator) catch {
                 writeAllSocketQuiet(conn_fd, "ERR Unable to open persistent storage\n");
                 return .keep_running;
             };
@@ -671,7 +709,7 @@ pub fn handleCommand(
             writeAllSocketQuiet(conn_fd, "OK\n");
         },
         .Load => {
-            var db = storage.DB.init() catch {
+            var db = storage.DB.initForLoad(allocator) catch {
                 writeAllSocketQuiet(conn_fd, "ERR No saved entries found\n");
                 return .keep_running;
             };
@@ -737,20 +775,36 @@ test "consumeWaylandAccum handles partial reads, multiple frames, and rejects in
     defer tray.deinit();
     var wl_accum = std.ArrayList(u8).init(allocator);
     defer wl_accum.deinit();
+    var wl_discard_until_nul = false;
 
     // Partial chunk without trailing NUL should remain buffered.
     try wl_accum.appendSlice("hello ");
-    try consumeWaylandAccum(&wl_accum, &master, &tray);
+    try consumeWaylandAccum(&wl_accum, &wl_discard_until_nul, &master, &tray);
     try std.testing.expectEqual(@as(usize, 0), tray.items.items.len);
 
-    // Finish first entry, include invalid UTF-8 binary entry, and start a third entry.
-    try wl_accum.appendSlice("world\n\x00\x89PNG\xff\xfe\x00second\x00partial");
-    try consumeWaylandAccum(&wl_accum, &master, &tray);
+    // Finish first entry, include invalid UTF-8 binary entry and \x01-marked UTF-16/NUL entry, and start a valid entry.
+    try wl_accum.appendSlice("world\r\n\x00\x89PNG\xff\xfe\x00h\x01i\x01\x00second\x00partial");
+    try consumeWaylandAccum(&wl_accum, &wl_discard_until_nul, &master, &tray);
 
     try std.testing.expectEqual(@as(usize, 2), tray.items.items.len);
     try std.testing.expectEqualStrings("hello world", tray.items.items[0]);
     try std.testing.expectEqualStrings("second", tray.items.items[1]);
     try std.testing.expectEqualStrings("partial", wl_accum.items);
+    try std.testing.expect(!wl_discard_until_nul);
+
+    // Simulate oversized frame discard: trailing fragment before `\x00` must be dropped, not stored.
+    wl_accum.clearRetainingCapacity();
+    wl_discard_until_nul = true;
+    try wl_accum.appendSlice("tail-of-oversized-entry");
+    try consumeWaylandAccum(&wl_accum, &wl_discard_until_nul, &master, &tray);
+    try std.testing.expect(wl_discard_until_nul);
+    try std.testing.expectEqual(@as(usize, 2), tray.items.items.len);
+
+    try wl_accum.appendSlice("-still-tail\x00clean-after-oversized\x00");
+    try consumeWaylandAccum(&wl_accum, &wl_discard_until_nul, &master, &tray);
+    try std.testing.expect(!wl_discard_until_nul);
+    try std.testing.expectEqual(@as(usize, 3), tray.items.items.len);
+    try std.testing.expectEqualStrings("clean-after-oversized", tray.items.items[2]);
 }
 
 test "handleCommand handles empty tray get/last, clear, and large list without leaks or underflow" {

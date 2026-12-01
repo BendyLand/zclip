@@ -1,20 +1,20 @@
 const std = @import("std");
 
-/// Spawn `wl-paste --type text --watch` with a null-byte separator between entries.
-/// Restricting to `--type text` prevents binary clipboard payloads (images, PDFs, etc.)
-/// from flooding the stream with arbitrary bytes and embedded NULs.
-/// Checking `CLIPBOARD_STATE=data` skips `nil`, `clear`, and `sensitive` states, and
-/// `tr -d '\000'` strips any stray embedded NULs so `\x00` framing never desynchronizes.
+/// Spawn `wl-paste --type text/plain;charset=utf-8 --watch` with a null-byte separator.
+/// Requesting `text/plain;charset=utf-8` explicitly prevents `wl-paste` from falling back to
+/// `text/html` (e.g. base64 images) or UTF-16 `text/*` targets (e.g. `text/x-moz-url`), while
+/// translating any stray embedded NULs to `\x01` preserves `\x00` framing and guarantees
+/// `isValidClipboardText` rejects binary/UTF-16 payloads instead of silently mutating them.
 pub fn spawnWatcher(allocator: std.mem.Allocator) !std.process.Child {
     var child = std.process.Child.init(
         &.{
             "wl-paste",
             "--type",
-            "text",
+            "text/plain;charset=utf-8",
             "--watch",
             "sh",
             "-c",
-            "[ \"${CLIPBOARD_STATE:-data}\" = data ] && { tr -d '\\000'; printf '\\000'; }",
+            "[ \"${CLIPBOARD_STATE:-data}\" = data ] && { tr '\\000' '\\001'; printf '\\000'; }",
         },
         allocator,
     );
